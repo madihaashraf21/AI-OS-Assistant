@@ -80,7 +80,7 @@ class StreamingCollectorClient:
             except Exception:
                 return _one_shot_collect()
 
-        deadline = time.time() + 2.5
+        deadline = time.time() + self.interval + 1.2
         while time.time() < deadline:
             with self._lock:
                 if self._latest is not None:
