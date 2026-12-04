@@ -29,7 +29,6 @@ class AlertStateTracker:
         return round((value - mean) / std, 2)
 
     def update(self, cpu_pct: float, ram_pct: float, now: float) -> Dict[str, Any]:
-        # Freeze baseline EWMA & window while a CPU alert is active so incidents don't pollute "normal"
         if self.cpu_alert_level is None:
             self.cpu_ewma = cpu_pct if self.cpu_ewma is None else (self.alpha * cpu_pct + (1 - self.alpha) * self.cpu_ewma)
             self.cpu_window.append(cpu_pct)
@@ -43,7 +42,6 @@ class AlertStateTracker:
 
         cpu_z = self._compute_zscore(cpu_pct, self.cpu_window, floor=3.0)
 
-        # CPU sustained threshold + 4s hysteresis before clearing
         if cpu_pct >= 75.0:
             self.cpu_recover_since = None
             if self.cpu_high_since is None:
@@ -64,7 +62,6 @@ class AlertStateTracker:
             elif self.cpu_alert_level is None:
                 self.cpu_high_since = None
 
-        # RAM sustained threshold + 4s hysteresis
         if ram_pct >= 80.0:
             self.ram_recover_since = None
             if self.ram_high_since is None:
