@@ -2,9 +2,33 @@ import json
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Optional, Dict, Any
 
-from python_backend.collector import C_BINARY, ensure_binary, collect_system_metrics
+BASE_DIR = Path(__file__).resolve().parent.parent
+C_BINARY = BASE_DIR / "c_collector" / "monitor"
+C_SOURCE = BASE_DIR / "c_collector" / "monitor.c"
+
+
+def _ensure_binary():
+    if not C_BINARY.exists():
+        subprocess.run(
+            ["gcc", "-Wall", "-O2", str(C_SOURCE), "-o", str(C_BINARY)],
+            check=True,
+        )
+
+
+def _one_shot_collect() -> Dict[str, Any]:
+    """Fallback single-shot execution of the C collector."""
+    _ensure_binary()
+    res = subprocess.run(
+        [str(C_BINARY)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    return json.loads(res.stdout)
 
 
 class StreamingCollectorClient:
@@ -21,7 +45,7 @@ class StreamingCollectorClient:
     def start(self):
         if self._running and self._proc and self._proc.poll() is None:
             return
-        ensure_binary()
+        _ensure_binary()
         self._running = True
         self._proc = subprocess.Popen(
             [str(C_BINARY), "--stream", "--interval", str(self.interval)],
@@ -54,9 +78,8 @@ class StreamingCollectorClient:
             try:
                 self.start()
             except Exception:
-                return collect_system_metrics()
+                return _one_shot_collect()
 
-        # Wait briefly on initial startup if no line arrived yet
         deadline = time.time() + 2.5
         while time.time() < deadline:
             with self._lock:
@@ -64,7 +87,7 @@ class StreamingCollectorClient:
                     return self._latest
             time.sleep(0.1)
 
-        return collect_system_metrics()
+        return _one_shot_collect()
 
 
 _client_instance: Optional[StreamingCollectorClient] = None
