@@ -108,7 +108,7 @@ class StreamingCollectorClient:
                     sample = dict(self._latest)
                     ts_ms = sample.get("timestamp_ms", int(time.time() * 1000))
                     age_sec = max(0.0, (time.time() * 1000.0 - ts_ms) / 1000.0)
-                    sample["is_stale"] = age_sec > (3.0 * self.interval)
+                    sample["is_stale"] = age_sec > max(10.0, 4.0 * self.interval)
                     sample["collector_pid"] = self.collector_pid
                     sample["collector_mode"] = "stream"
                     return sample
