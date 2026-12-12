@@ -1,12 +1,14 @@
-import base64
-import random
+"""Smart OS Doctor - Clean Streamlit observability dashboard."""
+from __future__ import annotations
+
+import html
+import os
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
-import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
@@ -22,770 +24,720 @@ from python_backend.main import (
 from ai.assistant import ask_os_assistant
 
 st.set_page_config(
-    page_title="Smart OS Doctor — Kernel Observability",
-    page_icon=":material/monitor_heart:",
+    page_title="Smart OS Doctor",
+    page_icon="🩺",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="expanded",
 )
 
+THRESH = {
+    "cpu": (80, 95),
+    "ram": (80, 92),
+    "swap": (40, 70),
+    "zombies": (3, 10),
+}
+PROTECTED_PIDS = {0, 1, os.getpid()}
+STATE_LABELS = {
+    "R": "Running", "S": "Sleeping", "D": "Disk wait",
+    "Z": "Zombie", "T": "Stopped", "I": "Idle",
+}
+QUICK_PROMPTS = [
+    ("Why is CPU high?",
+     "Why is CPU usage high right now? Name the top processes and what I should do."),
+    ("Analyze RAM & Swap",
+     "Analyze RAM and swap usage in the current snapshot. Is there memory pressure?"),
+    ("Check Zombies",
+     "Are there zombie processes? Which parents are responsible and how do I clean them up?"),
+    ("Context Switches",
+     "Is the context switch rate normal for this snapshot? What could be driving it?"),
+]
 
-@st.cache_data
-def build_3d_os_backdrop_b64() -> str:
-    """Generate a clean, deep 3D-perspective kernel telemetry SVG backdrop (zero text overlap)."""
-    random.seed(42)
-    r = random.random
-    svg_css = """
-    .grid-line { stroke: rgba(34, 211, 238, 0.11); stroke-width: 1; }
-    .horizon-glow { fill: url(#horizonGrad); }
-    .ecg-track { fill: none; stroke: rgba(34, 211, 238, 0.10); stroke-width: 2; }
-    .ecg-pulse {
-        fill: none; stroke: #22D3EE; stroke-width: 2.6; stroke-linecap: round;
-        stroke-dasharray: 240 1760; animation: ecgSweep 5.5s linear infinite;
-    }
-    @keyframes ecgSweep { from { stroke-dashoffset: 240; } to { stroke-dashoffset: -1760; } }
-    .node-orb { fill: url(#orbGrad); stroke: rgba(34, 211, 238, 0.55); stroke-width: 1.5; animation: floatOrb 7s ease-in-out infinite; }
-    @keyframes floatOrb { 0%, 100% { transform: translateY(0px); } 50% { transform: translateY(-8px); } }
-    .edge-line { stroke: rgba(148, 163, 184, 0.22); stroke-width: 1.2; stroke-dasharray: 4 4; }
-    .core-tile { fill: rgba(34, 211, 238, 0.14); stroke: rgba(34, 211, 238, 0.35); stroke-width: 1; animation: corePulse ease-in-out infinite; }
-    @keyframes corePulse { 0%, 100% { opacity: 0.25; } 50% { opacity: 0.85; } }
-    .bus-pkt { animation: busFlow 5s linear infinite; }
-    @keyframes busFlow { 0% { transform: translateX(0); opacity: 0; } 15% { opacity: 0.85; } 85% { opacity: 0.85; } 100% { transform: translateX(460px); opacity: 0; } }
-    @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
-    """
-    s = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice">'
-        "<defs>"
-        '<radialGradient id="horizonGrad" cx="50%" cy="22%" r="60%">'
-        '<stop offset="0%" stop-color="#22D3EE" stop-opacity="0.14"/>'
-        '<stop offset="55%" stop-color="#6366F1" stop-opacity="0.05"/>'
-        '<stop offset="100%" stop-color="#0B0F17" stop-opacity="0"/>'
-        "</radialGradient>"
-        '<radialGradient id="orbGrad" cx="35%" cy="30%" r="70%">'
-        '<stop offset="0%" stop-color="#22D3EE" stop-opacity="0.45"/>'
-        '<stop offset="100%" stop-color="#121826" stop-opacity="0.9"/>'
-        "</radialGradient>"
-        '<filter id="softGlow"><feGaussianBlur stdDeviation="4"/></filter>'
-        "</defs>"
-        f"<style>{svg_css}</style>"
-        '<rect width="1600" height="900" class="horizon-glow"/>'
+THEMES = {
+    "Dark": dict(
+        bg="#141413", surface="#1C1B19", subtle="#242320", border="#32302C",
+        text="#ECEBE6", muted="#9C988E", accent="#D97736",
+        ok="#4A9E73", warn="#D99B26", crit="#D9534F",
+        okbg="rgba(74,158,115,.14)", warnbg="rgba(217,155,38,.14)",
+        critbg="rgba(217,83,79,.14)", infobg="rgba(217,119,54,.14)",
+        cpu="#4A9E73", ram="#D97736",
+    ),
+    "Light": dict(
+        bg="#F7F6F2", surface="#FFFFFF", subtle="#F0EFEA", border="#DFDCD2",
+        text="#1F1E1B", muted="#66635B", accent="#C25E28",
+        ok="#2B7A57", warn="#B37417", crit="#C43E3A",
+        okbg="rgba(43,122,87,.11)", warnbg="rgba(179,116,23,.11)",
+        critbg="rgba(196,62,58,.11)", infobg="rgba(194,94,40,.11)",
+        cpu="#2B7A57", ram="#C25E28",
+    ),
+}
+
+BASE_CSS = """
+.stApp{background:var(--bg);color:var(--text);font-variant-numeric:tabular-nums;
+ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif}
+.block-container{padding-top:2.2rem;padding-bottom:5rem;max-width:100%;padding-left:2rem;padding-right:2rem}
+[data-testid="stHeader"]{background:transparent}
+[data-testid="stAppDeployButton"],#MainMenu,footer{display:none!important}
+[data-testid="stSidebar"]{background:var(--surface);border-right:1px solid var(--border)}
+[data-testid="stSidebarCollapsedControl"],[data-testid="stExpandSidebarButton"],
+[data-testid="collapsedControl"]{display:flex!important;visibility:visible!important;opacity:1!important}
+[data-testid="stSidebarCollapsedControl"] *,[data-testid="stExpandSidebarButton"] *,
+[data-testid="stSidebarCollapseButton"] *{color:var(--muted)!important}
+[data-stale="true"]{opacity:1!important}
+[data-testid="stElementContainer"]{transition:none!important}
+
+.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp p,.stApp label,.stApp li,
+[data-testid="stMarkdownContainer"],[data-testid="stWidgetLabel"] p{color:var(--text)}
+[data-testid="stCaptionContainer"],[data-testid="stCaptionContainer"] p{color:var(--muted)}
+[data-testid="stVerticalBlockBorderWrapper"]{border-color:var(--border)!important;background:var(--surface);border-radius:8px}
+
+[data-baseweb="input"]>div,[data-baseweb="base-input"],[data-baseweb="select"]>div{
+ background:var(--surface)!important;border-color:var(--border)!important}
+input,textarea{color:var(--text)!important;-webkit-text-fill-color:var(--text)!important}
+[data-baseweb="popover"] ul,[data-baseweb="menu"]{background:var(--surface)!important}
+[role="option"]{color:var(--text)!important;background:var(--surface)!important}
+[role="option"]:hover,[role="option"][aria-selected="true"]{background:var(--subtle)!important}
+span[data-baseweb="tag"]{background:var(--subtle)!important;color:var(--text)!important}
+
+[data-testid="stBaseButton-secondary"]{background:var(--surface);color:var(--text);
+ border:1px solid var(--border);border-radius:6px;font-weight:500;box-shadow:none;
+ transition:background .18s ease,border-color .18s ease,transform .15s ease}
+[data-testid="stBaseButton-secondary"]:hover{background:var(--subtle);border-color:var(--muted);color:var(--text);transform:translateY(-1px)}
+[data-testid="stBaseButton-primary"]{background:var(--accent);border:1px solid var(--accent);
+ color:#fff;border-radius:6px;font-weight:500;transition:opacity .18s ease,transform .15s ease}
+[data-testid="stBaseButton-primary"]:hover{opacity:.9;transform:translateY(-1px)}
+[data-testid="stBaseButton-secondary"] p,[data-testid="stBaseButton-primary"] p{color:inherit!important}
+
+.stTabs [data-baseweb="tab-list"]{border-bottom:1px solid var(--border)}
+.stTabs [data-baseweb="tab"] p{color:var(--muted);transition:color .2s ease}
+.stTabs [aria-selected="true"] p{color:var(--text)}
+.stTabs [data-baseweb="tab-highlight"]{background:var(--accent)!important;transition:all .25s ease}
+[data-testid="stChatMessage"]{background:var(--subtle);border:1px solid var(--border);border-radius:8px;
+ animation:msgSlide .25s ease-out}
+[data-testid="stBottom"]>div,[data-testid="stBottomBlockContainer"]{background:var(--bg)}
+[data-testid="stChatInput"]{background:var(--surface);border:1px solid var(--border)}
+
+@keyframes msgSlide{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
+@keyframes livePulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.85)}}
+
+.sod-header{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;
+ padding-bottom:14px;margin-bottom:16px;border-bottom:1px solid var(--border)}
+.sod-title{font-size:22px;font-weight:600;color:var(--text)}
+.sod-sub{font-size:13px;color:var(--muted);margin-top:2px}
+.sod-meta{display:flex;gap:24px;align-items:center;flex-wrap:wrap}
+.sod-meta-item .k{font-size:12px;color:var(--muted)}
+.sod-meta-item .v{font-size:14px;font-weight:500;color:var(--text)}
+.sod-health{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:6px;
+ border:1px solid;font-weight:600;font-size:14px;transition:all .3s ease}
+.sod-health small{font-weight:500;opacity:.8;margin-left:1px}
+.sod-dot{width:8px;height:8px;border-radius:50%;background:currentColor;animation:livePulse 2s infinite}
+.sod-health.ok{color:var(--ok);background:var(--okbg);border-color:var(--ok)}
+.sod-health.warn{color:var(--warn);background:var(--warnbg);border-color:var(--warn)}
+.sod-health.crit{color:var(--crit);background:var(--critbg);border-color:var(--crit)}
+
+.sod-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin:4px 0 16px}
+@media (max-width:1100px){.sod-grid{grid-template-columns:repeat(3,minmax(0,1fr))!important}}
+@media (max-width:640px){.sod-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
+.sod-card{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:14px 16px;
+ transition:border-color .2s ease,transform .2s ease,box-shadow .2s ease}
+.sod-card:hover{border-color:var(--accent);transform:translateY(-2px);box-shadow:0 4px 12px rgba(0,0,0,.08)}
+.sod-label{font-size:12px;font-weight:500;color:var(--muted);margin-bottom:6px}
+.sod-value{font-size:26px;font-weight:600;line-height:1.15;color:var(--text)}
+.sod-value small{font-size:13px;font-weight:500;color:var(--muted);margin-left:3px}
+.sod-delta{font-size:12px;margin-top:6px;color:var(--muted)}
+.sod-delta.up{color:var(--crit)}
+.sod-delta.down{color:var(--ok)}
+
+.sod-alert-title{font-size:15px;font-weight:600;color:var(--text)}
+.sod-alert-detail{font-size:13px;color:var(--muted);margin-top:2px}
+
+.sod-pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:12px;font-weight:500;
+ border:1px solid var(--border);background:var(--subtle);color:var(--text)}
+.sod-pill.ok{color:var(--ok);background:var(--okbg);border-color:var(--ok)}
+.sod-pill.warn{color:var(--warn);background:var(--warnbg);border-color:var(--warn)}
+.sod-pill.crit{color:var(--crit);background:var(--critbg);border-color:var(--crit)}
+.sod-pill.info{color:var(--accent);background:var(--infobg);border-color:var(--accent)}
+
+.sod-tablewrap{max-height:460px;overflow:auto;border:1px solid var(--border);border-radius:8px;background:var(--surface)}
+.sod-table{width:100%;border-collapse:collapse;font-size:13px}
+.sod-table th{position:sticky;top:0;background:var(--subtle);color:var(--muted);font-weight:600;
+ text-align:left;padding:8px 12px;border-bottom:1px solid var(--border);white-space:nowrap}
+.sod-table td{padding:6px 12px;border-bottom:1px solid var(--border);color:var(--text);white-space:nowrap;
+ transition:background .15s ease}
+.sod-table tr:hover td{background:var(--subtle)}
+.sod-table tr:last-child td{border-bottom:0}
+.sod-table .num{text-align:right}
+.sod-bar{position:relative;min-width:96px;height:20px;border-radius:4px;background:var(--subtle);overflow:hidden}
+.sod-bar>i{position:absolute;left:0;top:0;bottom:0;background:var(--cpu);opacity:.35;transition:width .35s ease}
+.sod-bar.ram>i{background:var(--ram)}
+.sod-bar>span{position:relative;padding:0 6px;line-height:20px;font-size:12px;color:var(--text)}
+
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+"""
+
+def theme_css(t: dict) -> str:
+    variables = ";".join(f"--{k}:{v}" for k, v in t.items())
+    return f"<style>:root{{{variables}}}{BASE_CSS}</style>"
+
+STATE_MAP = {
+    "running": "R", "sleeping": "S", "disk-sleep": "D", "stopped": "T",
+    "zombie": "Z", "idle": "I", "tracing-stop": "T", "dead": "X",
+}
+
+def pick(d, *names, default=None):
+    if isinstance(d, dict):
+        for name in names:
+            if d.get(name) is not None:
+                return d[name]
+    return default
+
+def num(v, default=0.0) -> float:
+    if isinstance(v, dict):
+        v = pick(v, "percent", "value", "usage", "usage_percent")
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+def norm_state(v) -> str:
+    v = str(v or "?").strip()
+    return STATE_MAP.get(v.lower(), (v[:1] or "?").upper())
+
+def normalize(s: dict) -> dict:
+    mem = pick(s, "memory", "mem", default={})
+    mem = mem if isinstance(mem, dict) else {}
+    swp = pick(s, "swap", default={})
+    swp = swp if isinstance(swp, dict) else {}
+    cpu_obj = pick(s, "cpu", default={})
+    proc_sum = pick(s, "process_summary", default={})
+
+    ram_total_mb = num(pick(mem, "total_mb"))
+    ram_avail_mb = num(pick(mem, "available_mb"))
+    ram_used_mb = num(pick(mem, "used_mb", default=max(ram_total_mb - ram_avail_mb, 0)))
+    swap_total_mb = num(pick(mem, "swap_total_mb", default=pick(swp, "total_mb")))
+    swap_used_mb = num(pick(mem, "swap_used_mb", default=pick(swp, "used_mb")))
+
+    ram_pct = num(pick(mem, "ram_percent", "percent", default=pick(s, "ram_percent")),
+                  ram_used_mb / ram_total_mb * 100 if ram_total_mb else 0.0)
+    swap_pct = num(pick(mem, "swap_percent", "percent", default=pick(s, "swap_percent")),
+                   swap_used_mb / swap_total_mb * 100 if swap_total_mb else 0.0)
+
+    plist = []
+    for p in pick(s, "all_processes", "processes", default=[]) or []:
+        if not isinstance(p, dict):
+            continue
+        rss = pick(p, "rss_mb")
+        rss = num(rss) if rss is not None else num(pick(p, "rss_kb", "rss")) / 1024.0
+        ram = pick(p, "ram_percent", "memory_percent")
+        ram = num(ram, rss / ram_total_mb * 100 if ram_total_mb else 0.0)
+        plist.append(dict(
+            pid=int(num(pick(p, "pid"))), ppid=int(num(pick(p, "ppid"))),
+            name=str(pick(p, "name", "comm", default="?")),
+            state=norm_state(pick(p, "state", "status")),
+            cpu=num(pick(p, "cpu_percent", "cpu")), ram=ram, rss=rss,
+            threads=int(num(pick(p, "threads", "num_threads"))),
+            nice=int(num(pick(p, "nice"))),
+        ))
+
+    zombies = pick(proc_sum, "zombie", default=pick(s, "zombie_count"))
+    zombies = int(num(zombies)) if zombies is not None else sum(p["state"] == "Z" for p in plist)
+    nproc = pick(proc_sum, "total", default=pick(s, "process_count"))
+    nproc = int(num(nproc)) if nproc is not None else len(plist)
+
+    return dict(
+        ts=int(num(pick(s, "timestamp_ms"), time.time() * 1000)),
+        uptime=num(pick(s, "uptime_seconds", "uptime")),
+        cpu=num(pick(cpu_obj, "usage_percent", default=pick(s, "cpu_percent", "cpu"))),
+        ram=ram_pct, swap=swap_pct,
+        ctx=num(pick(cpu_obj, "context_switches_per_sec", default=pick(s, "context_switches_per_sec"))),
+        procs=nproc, zombies=zombies,
+        health=pick(s, "health_score", "health"),
+        ram_total_mb=ram_total_mb, ram_avail_mb=ram_avail_mb, ram_used_mb=ram_used_mb,
+        swap_total_mb=swap_total_mb, swap_used_mb=swap_used_mb,
+        plist=plist,
     )
 
-    # 3D Perspective Floor Grid (bottom third)
-    vanish_x, vanish_y = 800, 460
-    for i in range(-10, 11):
-        bottom_x = 800 + i * 145
-        s += f'<line class="grid-line" x1="{vanish_x}" y1="{vanish_y}" x2="{bottom_x}" y2="900"/>'
-    for row in [530, 585, 650, 725, 810, 895]:
-        s += f'<line class="grid-line" x1="0" y1="{row}" x2="1600" y2="{row}"/>'
+def fmt_uptime(sec: float) -> str:
+    sec = int(sec)
+    d, rem = divmod(sec, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    return f"{d}d {h}h {m}m" if d else f"{h}h {m}m"
 
-    # Subtle Kernel Heartbeat (ECG) across mid-background
-    ecg = (
-        "M0 460 H340 l14 -28 l14 28 H430 l12 22 l18 -130 l18 165 l12 -57 "
-        "H580 q26 -40 52 0 H980 l14 -28 l14 28 H1070 l12 22 l18 -130 l18 165 l12 -57 H1600"
+def fmt_time(ts_ms: int) -> str:
+    return datetime.fromtimestamp(ts_ms / 1000).strftime("%H:%M:%S")
+
+def fmt_gb(mb: float) -> str:
+    return f"{mb / 1024:.2f} GB" if mb else "0.00 GB"
+
+def hex_rgba(h: str, a: float) -> str:
+    h = h.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r},{g},{b},{a})"
+
+def card(label, value, unit="", sub="", sub_cls="") -> str:
+    unit_html = f"<small>{unit}</small>" if unit else ""
+    return (
+        f'<div class="sod-card"><div class="sod-label">{label}</div>'
+        f'<div class="sod-value">{value}{unit_html}</div>'
+        f'<div class="sod-delta {sub_cls}">{sub}</div></div>'
     )
-    s += (
-        f'<path class="ecg-track" d="{ecg}"/>'
-        f'<path class="ecg-pulse" pathLength="2000" d="{ecg}" filter="url(#softGlow)"/>'
-        f'<path class="ecg-pulse" pathLength="2000" d="{ecg}"/>'
+
+def table_html(headers, rows, num_cols=()) -> str:
+    th = "".join(f'<th class="{"num" if i in num_cols else ""}">{h}</th>' for i, h in enumerate(headers))
+    body = "".join(
+        "<tr>" + "".join(f'<td class="{"num" if i in num_cols else ""}">{c}</td>' for i, c in enumerate(r)) + "</tr>"
+        for r in rows
+    )
+    return f'<div class="sod-tablewrap"><table class="sod-table"><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table></div>'
+
+def bar(v: float, cls: str = "") -> str:
+    w = max(0.0, min(100.0, v))
+    return f'<div class="sod-bar {cls}"><i style="width:{w:.1f}%"></i><span>{v:.1f}</span></div>'
+
+def state_pill(state: str) -> str:
+    cls = {"Z": "crit", "D": "warn", "R": "ok"}.get(state, "")
+    label = STATE_LABELS.get(state, state)
+    return f'<span class="sod-pill {cls}">{html.escape(state)} {label}</span>'
+
+def init_state():
+    ss = st.session_state
+    ss.setdefault("history", deque(maxlen=150))
+    ss.setdefault("incidents", [])
+    ss.setdefault("active_alerts", {})
+    ss.setdefault("chat", [])
+    ss.setdefault("pending", None)
+    ss.setdefault("snapshot", None)
+
+def sample():
+    try:
+        iv = float(st.session_state.get("interval", 2))
+        raw = get_system_snapshot(interval=iv)
+        st.session_state.snapshot = raw
+    except Exception as exc:
+        raw = st.session_state.snapshot
+        st.error(f"Collector error: {exc}")
+        if raw is None:
+            return None
+    n = normalize(raw)
+    hist = st.session_state.history
+    if not hist or hist[-1]["ts"] != n["ts"]:
+        entry = {k: n[k] for k in ("ts", "cpu", "ram", "swap", "ctx", "procs", "zombies")}
+        if not hist:
+            hist.append({**entry, "ts": n["ts"] - int(st.session_state.get("interval", 2) * 1000)})
+        hist.append(entry)
+    return n
+
+def delta60(key: str, cur: float, ts: int):
+    base = None
+    for h in st.session_state.history:
+        if h["ts"] <= ts - 60_000:
+            base = h
+    return None if base is None else cur - base[key]
+
+def level(v, warn, crit):
+    return "Critical" if v >= crit else "Warning" if v >= warn else None
+
+def compute_alerts(n: dict) -> list:
+    plist = n["plist"]
+    by_pid = {p["pid"]: p for p in plist}
+    top_cpu = max(plist, key=lambda p: p["cpu"], default=None)
+    top_mem = max(plist, key=lambda p: p["rss"], default=None)
+    out = []
+
+    def add(kind, sev, title, detail, proc):
+        out.append(dict(
+            kind=kind, sev=sev, title=title, detail=detail,
+            pid=proc["pid"] if proc else None,
+            pname=proc["name"] if proc else "-",
+        ))
+
+    sev = level(n["cpu"], *THRESH["cpu"])
+    if sev:
+        add("cpu", sev, f"High CPU usage ({n['cpu']:.0f}%)", "Top CPU consumer in this sample.", top_cpu)
+    sev = level(n["ram"], *THRESH["ram"])
+    if sev:
+        add("ram", sev, f"High memory usage ({n['ram']:.0f}%)", "Largest resident set in this sample.", top_mem)
+    sev = level(n["swap"], *THRESH["swap"])
+    if sev:
+        add("swap", sev, f"Swap in use ({n['swap']:.0f}%)", "Largest resident set in this sample.", top_mem)
+    sev = level(n["zombies"], *THRESH["zombies"])
+    if sev:
+        counts = Counter(p["ppid"] for p in plist if p["state"] == "Z")
+        ppid = counts.most_common(1)[0][0] if counts else None
+        parent = by_pid.get(ppid) or ({"pid": ppid, "name": "unknown"} if ppid else None)
+        add("zombies", sev, f"{n['zombies']} zombie processes", "Parent is not reaping its children.", parent)
+    out.sort(key=lambda a: a["sev"] != "Critical")
+    return out
+
+def health_score(n: dict, alerts: list):
+    if n["health"] is not None:
+        score = int(max(0, min(100, num(n["health"]))))
+    else:
+        penalty = max(0, n["cpu"] - 70) + max(0, n["ram"] - 75) + n["swap"] * 0.3 + min(n["zombies"] * 3, 15)
+        score = int(max(0, min(100, round(100 - penalty))))
+    if any(a["sev"] == "Critical" for a in alerts) or score < 50:
+        status = "Critical"
+    elif alerts or score < 80:
+        status = "Warning"
+    else:
+        status = "Healthy"
+    return score, status
+
+def log_incidents(alerts: list, ts: int):
+    ss = st.session_state
+    active = ss.active_alerts
+    current = {a["kind"]: a for a in alerts}
+    for kind, a in current.items():
+        if active.get(kind, (None,))[0] != a["sev"]:
+            ss.incidents.insert(0, dict(
+                time=fmt_time(ts), sev=a["sev"], title=a["title"],
+                cause=f"{a['pname']} (PID {a['pid']})" if a["pid"] else "-", detail=a["detail"],
+            ))
+    for kind, (_, title) in active.items():
+        if kind not in current:
+            ss.incidents.insert(0, dict(
+                time=fmt_time(ts), sev="Info", title=f"Cleared: {title}", cause="-",
+                detail="Metric returned below its threshold.",
+            ))
+    ss.active_alerts = {k: (a["sev"], a["title"]) for k, a in current.items()}
+    del ss.incidents[200:]
+
+def call_backend(kind, pid, action, confirmed, expected_start_time=None, token=None):
+    if kind == "stop":
+        force = (action == "SIGKILL")
+        if not confirmed:
+            return request_process_stop(pid, confirmed=False, force=force)
+        return request_process_stop(pid, confirmed=True, force=force, expected_start_time=expected_start_time, token=token)
+    act = "sigchld" if action == "SIGCHLD" else "terminate"
+    if not confirmed:
+        return request_zombie_parent_action(pid, action=act, confirmed=False)
+    return request_zombie_parent_action(pid, action=act, confirmed=True, expected_start_time=expected_start_time, token=token)
+
+def result_error(res):
+    if isinstance(res, dict) and res.get("status") in ("blocked", "error"):
+        return str(res.get("message") or "Request was rejected.")
+    return None
+
+def flash(level_name: str, msg: str):
+    st.session_state.flash = (level_name, msg)
+
+def begin(kind, pid, action, name, origin):
+    if pid in PROTECTED_PIDS or pid is None:
+        flash("error", f"PID {pid} is protected and cannot be signalled from the dashboard.")
+        return
+    try:
+        res = call_backend(kind, pid, action, False)
+    except Exception as exc:
+        flash("error", f"Request failed: {exc}")
+        return
+    err = result_error(res)
+    token = res.get("token") if isinstance(res, dict) else None
+    if err or not token:
+        flash("error", err or "Backend did not return a confirmation token.")
+        return
+    st.session_state.pending = dict(
+        kind=kind, pid=pid, action=action, name=name, origin=origin,
+        token=token, expected_start_time=res.get("start_time"),
     )
 
-    # 3D-shaded Process Tree Orbs (top-right ambient zone)
-    edges = [(1390, 95, 1310, 165), (1390, 95, 1470, 165), (1310, 165, 1265, 235), (1310, 165, 1355, 235)]
-    for x1, y1, x2, y2 in edges:
-        s += f'<line class="edge-line" x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}"/>'
-    for idx, (cx, cy) in enumerate([(1390, 95), (1310, 165), (1470, 165), (1265, 235), (1355, 235)]):
-        s += f'<circle class="node-orb" cx="{cx}" cy="{cy}" r="14" style="animation-delay:{idx*0.6:.1f}s"/>'
+def confirm_pending():
+    p = st.session_state.pending
+    st.session_state.pending = None
+    if not p:
+        return
+    try:
+        res = call_backend(p["kind"], p["pid"], p["action"], True,
+                           expected_start_time=p["expected_start_time"], token=p["token"])
+    except Exception as exc:
+        flash("error", f"{p['action']} failed: {exc}")
+        return
+    err = result_error(res)
+    if err:
+        flash("error", err)
+    else:
+        msg = res.get("message") if isinstance(res, dict) else None
+        flash("success", msg or f"{p['action']} sent to {p['name']} (PID {p['pid']}).")
 
-    # Isometric-style Core & Page Frame Matrices (bottom corners)
-    for i in range(8):
-        x = 1230 + (i % 4) * 56
-        y = 735 + (i // 4) * 44
-        s += f'<rect class="core-tile" x="{x}" y="{y}" width="46" height="34" rx="7" style="animation-duration:{1.8+r()*2.5:.1f}s;animation-delay:-{r()*2:.1f}s"/>'
+def cancel_pending():
+    st.session_state.pending = None
 
-    for i in range(12):
-        x = 110 + (i % 6) * 38
-        y = 735 + (i // 6) * 44
-        s += f'<rect class="core-tile" x="{x}" y="{y}" width="30" height="34" rx="6" style="animation-duration:{2.2+r()*3:.1f}s;animation-delay:-{r()*3:.1f}s"/>'
+def render_pending(origin: str):
+    p = st.session_state.pending
+    if not p or p["origin"] != origin:
+        return
+    with st.container(border=True):
+        extra = " This cannot be caught and unsaved work is lost." if p["action"] == "SIGKILL" else ""
+        target = "parent of zombie " if p["kind"] == "zombie" else ""
+        st.warning(f"Confirm **{p['action']}** to {target}`{p['name']}` (PID {p['pid']}).{extra}")
+        c1, c2 = st.columns(2)
+        c1.button("Confirm", key=f"confirm_{origin}", type="primary", on_click=confirm_pending, use_container_width=True)
+        c2.button("Cancel", key=f"cancel_{origin}", on_click=cancel_pending, use_container_width=True)
 
-    # Kernel Run-Queue Bus Packets
-    s += '<line class="edge-line" x1="570" y1="815" x2="1030" y2="815"/>'
-    for idx, col in enumerate(["#22D3EE", "#818CF8", "#22C55E"]):
-        s += f'<rect class="bus-pkt" x="570" y="809" width="32" height="12" rx="6" fill="{col}" style="animation-delay:{idx*1.6:.1f}s"/>'
-
-    s += "</svg>"
-    return base64.b64encode(s.encode()).decode()
-
-
-# Inject Design System CSS ONCE outside the run_every fragment (prevents entrance animation flicker)
-st.markdown(
-    f"""
-    <style>
-    :root {{
-        --bg-base: #0B0F17;
-        --card-bg: rgba(18, 24, 38, 0.74);
-        --card-border: rgba(255, 255, 255, 0.08);
-        --accent: #22D3EE;
-        --green: #22C55E;
-        --amber: #F59E0B;
-        --red: #EF4444;
-    }}
-
-    .stApp {{
-        background-color: var(--bg-base);
-        font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-        font-variant-numeric: tabular-nums;
-    }}
-
-    [data-testid="stHeader"], [data-testid="stAppViewContainer"] {{
-        background: transparent;
-    }}
-
-    /* 3D Perspective OS Scene Backdrop */
-    .stApp::before {{
-        content: "";
-        position: fixed;
-        inset: 0;
-        z-index: 0;
-        pointer-events: none;
-        opacity: 0.9;
-        background: url("data:image/svg+xml;base64,{build_3d_os_backdrop_b64()}") center/cover no-repeat;
-    }}
-
-    /* Soft Vignette so foreground cards stay razor-sharp */
-    .stApp::after {{
-        content: "";
-        position: fixed;
-        inset: 0;
-        z-index: 0;
-        pointer-events: none;
-        background: radial-gradient(ellipse at 50% 35%, rgba(11,15,23,0.28) 0%, rgba(11,15,23,0.88) 100%);
-    }}
-
-    .block-container, section[data-testid="stSidebar"] {{
-        position: relative;
-        z-index: 1;
-        padding-top: 1.4rem !important;
-    }}
-
-    /* Static Entrance Animation (only runs once on initial load, outside fragment) */
-    @keyframes fadeSlideUp {{
-        from {{ opacity: 0; transform: translateY(12px); }}
-        to {{ opacity: 1; transform: translateY(0); }}
-    }}
-
-    .hero-shell {{
-        animation: fadeSlideUp 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
-        background: linear-gradient(135deg, rgba(18, 24, 38, 0.85) 0%, rgba(15, 23, 42, 0.68) 100%);
-        border: 1px solid rgba(255, 255, 255, 0.09);
-        border-top: 1px solid rgba(34, 211, 238, 0.28);
-        border-radius: 16px;
-        padding: 18px 24px;
-        backdrop-filter: blur(16px);
-        box-shadow: 0 18px 40px -15px rgba(0, 0, 0, 0.65);
-        margin-bottom: 14px;
-    }}
-
-    /* 3D Glassmorphic KPI Cards */
-    .kpi-card {{
-        background: var(--card-bg);
-        border: 1px solid var(--card-border);
-        border-top: 1px solid rgba(255, 255, 255, 0.14);
-        border-radius: 14px;
-        padding: 14px 16px 10px 16px;
-        backdrop-filter: blur(14px);
-        box-shadow: 0 12px 28px -10px rgba(0, 0, 0, 0.6);
-        transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.3s ease, box-shadow 0.3s ease;
-    }}
-    .kpi-card:hover {{
-        transform: translateY(-4px) scale(1.01);
-        border-color: rgba(34, 211, 238, 0.42);
-        box-shadow: 0 18px 34px -10px rgba(34, 211, 238, 0.16);
-    }}
-    .kpi-label {{
-        color: #94A3B8;
-        font-size: 0.78rem;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-        margin-bottom: 4px;
-    }}
-    .kpi-val {{
-        color: #F8FAFC;
-        font-size: 1.55rem;
-        font-weight: 700;
-        line-height: 1.15;
-    }}
-    .kpi-sub {{
-        font-size: 0.78rem;
-        margin-top: 4px;
-        font-weight: 500;
-    }}
-
-    /* Pulsing LIVE Beacon */
-    @keyframes pulseBeacon {{
-        0%, 100% {{ transform: scale(1); opacity: 1; box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.6); }}
-        50% {{ transform: scale(1.15); opacity: 0.85; box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); }}
-    }}
-    .live-dot {{
-        display: inline-block;
-        width: 9px;
-        height: 9px;
-        border-radius: 50%;
-        background: #22C55E;
-        margin-right: 7px;
-        animation: pulseBeacon 2s infinite;
-    }}
-
-    /* Alert Card with Slow Red Glow ONLY when Critical */
-    @keyframes criticalGlow {{
-        0%, 100% {{ box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.45), 0 8px 24px rgba(239, 68, 68, 0.14); }}
-        50% {{ box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.85), 0 8px 32px rgba(239, 68, 68, 0.30); }}
-    }}
-    .alert-card {{
-        background: rgba(18, 24, 38, 0.84);
-        border-radius: 14px;
-        padding: 14px 18px;
-        backdrop-filter: blur(14px);
-        margin-bottom: 12px;
-        transition: all 0.4s ease;
-    }}
-    .alert-critical {{
-        border: 1px solid rgba(239, 68, 68, 0.65);
-        animation: criticalGlow 2.8s ease-in-out infinite;
-    }}
-    .alert-warning {{
-        border: 1px solid rgba(245, 158, 11, 0.5);
-    }}
-
-    /* Clean Tabs Styling */
-    .stTabs [data-baseweb="tab-list"] {{
-        gap: 8px;
-        background: rgba(18, 24, 38, 0.65);
-        padding: 6px;
-        border-radius: 12px;
-        border: 1px solid rgba(255, 255, 255, 0.06);
-    }}
-    .stTabs [data-baseweb="tab"] {{
-        border-radius: 8px;
-        padding: 8px 16px;
-        font-weight: 600;
-    }}
-
-    @media (prefers-reduced-motion: reduce) {{
-        *, *::before, *::after {{
-            animation: none !important;
-            transition: none !important;
-        }}
-    }}
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-# Session State Initialization
-if "history" not in st.session_state:
-    st.session_state.history = deque(maxlen=150)
-if "incidents" not in st.session_state:
-    st.session_state.incidents = deque(maxlen=50)
-if "last_sample_ts" not in st.session_state:
-    st.session_state.last_sample_ts = None
-if "chat_messages" not in st.session_state:
-    st.session_state.chat_messages = [
-        {
-            "role": "assistant",
-            "content": "Hello! I am **Smart OS Doctor** grounded in live `/proc` telemetry. Ask me *'Why is CPU high?'*, *'Check zombie processes'*, or *'stop PID 1234'*.",
-        }
-    ]
-if "pending_stop" not in st.session_state:
-    st.session_state.pending_stop = None
-if "pending_zombie_action" not in st.session_state:
-    st.session_state.pending_zombie_action = None
-if "queued_ai_prompt" not in st.session_state:
-    st.session_state.queued_ai_prompt = None
-
-# Sidebar Controls
-with st.sidebar:
-    st.markdown("### :material/tune: Telemetry Controls")
-    auto_refresh = st.toggle("Auto-Refresh Live Stream", value=True)
-    refresh_interval = st.slider("Sampling Interval (sec)", min_value=1, max_value=10, value=2)
-    if st.button(":material/refresh: Refresh Now", use_container_width=True):
-        st.rerun()
-
-run_every = refresh_interval if auto_refresh else None
-
-
-def compute_health_score(snapshot: dict) -> int:
-    cpu = snapshot["cpu"].get("ewma_percent", snapshot["cpu"]["usage_percent"])
-    ram = snapshot["memory"]["ram_percent"]
-    swap = snapshot["memory"]["swap_percent"]
-    zombies = snapshot["process_summary"]["zombie"]
-    score = 100.0
-    score -= max(0.0, (cpu - 25.0) * 0.55)
-    score -= max(0.0, (ram - 45.0) * 0.50)
-    score -= swap * 0.25
-    score -= zombies * 8.0
-    return int(max(5, min(100, round(score))))
-
-
-def render_health_gauge_svg(score: int, status: str) -> str:
-    color = "#22C55E" if status == "Healthy" else ("#F59E0B" if status == "Warning" else "#EF4444")
-    radius = 32
-    circumference = 2 * 3.14159 * radius
-    offset = circumference * (1 - score / 100.0)
-    return f"""
-    <div style="display:flex;align-items:center;gap:14px;justify-content:flex-end;">
-        <div style="text-align:right;">
-            <div style="font-size:0.75rem;color:#94A3B8;text-transform:uppercase;letter-spacing:0.06em;">Health Score</div>
-            <span style="display:inline-block;margin-top:4px;padding:3px 10px;border-radius:999px;font-size:0.78rem;font-weight:700;background:{color}22;color:{color};border:1px solid {color}66;">
-                {status.upper()}
-            </span>
-        </div>
-        <svg width="82" height="82" viewBox="0 0 82 82">
-            <circle cx="41" cy="41" r="{radius}" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="7"/>
-            <circle cx="41" cy="41" r="{radius}" fill="none" stroke="{color}" stroke-width="7"
-                    stroke-dasharray="{circumference:.1f}" stroke-dashoffset="{offset:.1f}"
-                    stroke-linecap="round" transform="rotate(-90 41 41)"
-                    style="transition: stroke-dashoffset 0.6s ease, stroke 0.4s ease;"/>
-            <text x="41" y="46" text-anchor="middle" fill="#F8FAFC" font-size="18" font-weight="700">{score}</text>
-        </svg>
-    </div>
-    """
-
-
-def build_sparkline_svg(values: list, color: str) -> str:
-    if len(values) < 2:
-        return '<svg width="100%" height="26"></svg>'
-    recent = values[-24:]
-    vmin, vmax = min(recent), max(recent)
-    span = (vmax - vmin) if (vmax - vmin) > 0.5 else 1.0
-    pts = []
-    for i, v in enumerate(recent):
-        x = (i / (len(recent) - 1)) * 140
-        y = 24 - ((v - vmin) / span) * 20
-        pts.append(f"{x:.1f},{y:.1f}")
-    poly = " ".join(pts)
-    return f"""
-    <svg width="100%" height="26" viewBox="0 0 140 26" preserveAspectRatio="none" style="margin-top:6px;display:block;">
-        <polyline fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="{poly}"/>
-    </svg>
-    """
-
-
-def get_60s_delta(history_list: list, key: str, current_val: float, invert_good: bool = True):
-    """Compare current value against ~60s ago; return (text, color)."""
-    if len(history_list) < 15:
-        return "— Baseline", "#94A3B8"
-    target_idx = max(0, len(history_list) - 30)
-    past_val = history_list[target_idx].get(key, current_val)
-    diff = round(current_val - past_val, 1)
-    if abs(diff) < 0.5:
-        return "● Steady (60s)", "#94A3B8"
-    arrow = "▲" if diff > 0 else "▼"
-    is_worse = (diff > 0) if invert_good else (diff < 0)
-    color = "#EF4444" if is_worse else "#22C55E"
-    return f"{arrow} {abs(diff)} vs 60s ago", color
-
-
-@st.fragment(run_every=run_every)
-def render_live_observatory():
-    snapshot = get_system_snapshot(interval=float(refresh_interval))
-    st.session_state.latest_snapshot = snapshot
-    cpu = snapshot["cpu"]
-    mem = snapshot["memory"]
-    proc_sum = snapshot["process_summary"]
-
-    sample_ts = snapshot.get("timestamp_ms", int(time.time() * 1000))
-    sample_time_str = datetime.fromtimestamp(sample_ts / 1000.0).strftime("%H:%M:%S")
-
-    if st.session_state.last_sample_ts != sample_ts:
-        st.session_state.last_sample_ts = sample_ts
-        st.session_state.history.append({
-            "time": sample_time_str,
-            "cpu": cpu["usage_percent"],
-            "ram": mem["ram_percent"],
-            "swap": mem["swap_percent"],
-            "ctxt": cpu["context_switches_per_sec"],
-            "procs": proc_sum["total"],
-            "zombies": proc_sum["zombie"],
-        })
-        for a in snapshot["alerts"]:
-            st.session_state.incidents.appendleft({
-                "time": sample_time_str,
-                "level": a["level"].upper(),
-                "title": a["title"],
-                "detail": a["detail"],
-                "cause": f"{a.get('cause_name', 'System')} (PID {a.get('cause_pid', '-')})",
-            })
-
-    hist_list = list(st.session_state.history)
-    health_score = compute_health_score(snapshot)
-
-    # Top Command Header
-    st.markdown('<div class="hero-shell">', unsafe_allow_html=True)
-    h_left, h_right = st.columns([2.2, 1])
-    with h_left:
-        st.markdown(
-            f"""
-            <div style="display:flex;align-items:center;gap:10px;">
-                <span style="font-size:1.75rem;font-weight:800;color:#F8FAFC;letter-spacing:-0.02em;">Smart OS Doctor</span>
-                <span style="font-size:0.75rem;font-weight:700;padding:3px 10px;border-radius:999px;background:rgba(34,211,238,0.14);color:#22D3EE;border:1px solid rgba(34,211,238,0.35);">
-                    <span class="live-dot"></span>LIVE STREAM
-                </span>
-            </div>
-            <div style="color:#94A3B8;font-size:0.9rem;margin-top:4px;">
-                Real-time Linux <code>/proc</code> kernel telemetry, <code>pidfd</code> process safety &amp; Gemini diagnostics
-                &nbsp;•&nbsp; Uptime: <strong style="color:#E2E8F0;">{round(snapshot['uptime_seconds']/60, 1)}m</strong>
-                &nbsp;•&nbsp; Updated: <strong style="color:#22D3EE;">{sample_time_str}</strong>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    with h_right:
-        st.markdown(render_health_gauge_svg(health_score, snapshot["health_status"]), unsafe_allow_html=True)
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    # Compact Cause-Driven Alert Card (Replaces Bare Red Banner)
-    if snapshot["alerts"]:
-        primary = snapshot["alerts"][0]
-        sev_cls = "alert-critical" if primary["level"] == "critical" else "alert-warning"
-        badge_col = "#EF4444" if primary["level"] == "critical" else "#F59E0B"
-        cause_pid = primary.get("cause_pid", 0)
-        cause_name = primary.get("cause_name", "System")
-
-        st.markdown(
-            f"""
-            <div class="alert-card {sev_cls}">
-                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-                    <div>
-                        <span style="font-weight:800;color:{badge_col};text-transform:uppercase;font-size:0.78rem;letter-spacing:0.05em;">
-                            ● {primary['level']} ALERT
-                        </span>
-                        <span style="color:#F8FAFC;font-weight:700;font-size:1rem;margin-left:8px;">{primary['title']}</span>
-                        <div style="color:#CBD5E1;font-size:0.86rem;margin-top:3px;">{primary['detail']}</div>
-                    </div>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        if cause_pid and cause_pid > 2:
-            ac1, ac2, ac3 = st.columns([1.2, 1.2, 3])
-            with ac1:
-                if st.button(f":material/psychology: Explain {cause_name}", key="alert_explain_btn", use_container_width=True):
-                    st.session_state.queued_ai_prompt = f"Explain why {cause_name} (PID {cause_pid}) is causing {primary['title']} and what I should do."
-                    st.rerun(scope="app")
-            with ac2:
-                if st.button(f":material/stop_circle: Stop Safely ({cause_pid})", key="alert_stop_btn", use_container_width=True):
-                    res = request_process_stop(int(cause_pid), confirmed=False)
-                    if res["status"] == "blocked":
-                        st.error(res["message"])
-                    elif res["status"] == "confirmation_required":
-                        st.session_state.pending_stop = {
-                            "pid": int(cause_pid),
-                            "force": False,
-                            "start_time": res["start_time"],
-                            "token": res["token"],
-                            "message": res["message"],
-                        }
-
-    # Confirmation Banners (Global inside fragment so user can confirm immediately)
-    if st.session_state.pending_stop:
-        pending = st.session_state.pending_stop
-        st.warning(f"**Confirm Process Termination:** {pending['message']}")
-        cy, cn = st.columns(2)
-        with cy:
-            if st.button(":material/check_circle: Confirm & Execute pidfd_send_signal", use_container_width=True):
-                exec_res = request_process_stop(
-                    pending["pid"],
-                    confirmed=True,
-                    force=pending["force"],
-                    expected_start_time=pending.get("start_time"),
-                    token=pending.get("token"),
-                )
-                if exec_res["status"] == "terminated":
-                    st.success(exec_res["message"])
-                else:
-                    st.error(exec_res["message"])
-                st.session_state.pending_stop = None
-        with cn:
-            if st.button(":material/cancel: Cancel", use_container_width=True):
-                st.session_state.pending_stop = None
-
-    if st.session_state.pending_zombie_action:
-        pz = st.session_state.pending_zombie_action
-        st.warning(f"**Confirm Parent Signal:** {pz['message']}")
-        zy, zn = st.columns(2)
-        with zy:
-            if st.button(":material/check_circle: Confirm Parent Action", use_container_width=True):
-                exec_res = request_zombie_parent_action(
-                    pz["zombie_pid"],
-                    action=pz["action"],
-                    confirmed=True,
-                    expected_start_time=pz["start_time"],
-                    token=pz["token"],
-                )
-                if exec_res["status"] == "completed":
-                    st.success(exec_res["message"])
-                else:
-                    st.error(exec_res["message"])
-                st.session_state.pending_zombie_action = None
-        with zn:
-            if st.button(":material/cancel: Cancel Parent Action", use_container_width=True):
-                st.session_state.pending_zombie_action = None
-
-    # 6 Glassmorphic KPI Cards with Sparklines & Real 60s Deltas
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-    cpu_delta_txt, cpu_delta_col = get_60s_delta(hist_list, "cpu", cpu["usage_percent"], invert_good=True)
-    ram_delta_txt, ram_delta_col = get_60s_delta(hist_list, "ram", mem["ram_percent"], invert_good=True)
-    swap_delta_txt, swap_delta_col = get_60s_delta(hist_list, "swap", mem["swap_percent"], invert_good=True)
-    ctxt_delta_txt, ctxt_delta_col = get_60s_delta(hist_list, "ctxt", cpu["context_switches_per_sec"], invert_good=True)
-
-    kpis = [
-        (c1, "CPU Load", f"{cpu['usage_percent']}%", cpu_delta_txt, cpu_delta_col, [x["cpu"] for x in hist_list], "#22D3EE"),
-        (c2, "RAM Used", f"{mem['ram_percent']}%", ram_delta_txt, ram_delta_col, [x["ram"] for x in hist_list], "#818CF8"),
-        (c3, "Swap Used", f"{mem['swap_percent']}%", swap_delta_txt, swap_delta_col, [x["swap"] for x in hist_list], "#F59E0B"),
-        (c4, "Ctx Switches/s", f"{cpu['context_switches_per_sec']:,}", ctxt_delta_txt, ctxt_delta_col, [x["ctxt"] for x in hist_list], "#38BDF8"),
-        (c5, "Processes", f"{proc_sum['total']}", f"● {proc_sum['running']} running", "#22C55E", [x["procs"] for x in hist_list], "#22C55E"),
-        (c6, "Zombies (Z)", f"{proc_sum['zombie']}", "● Action needed" if proc_sum["zombie"] > 0 else "● Clean state", "#EF4444" if proc_sum["zombie"] > 0 else "#22C55E", [x["zombies"] for x in hist_list], "#EF4444"),
-    ]
-    for col, title, val, sub, sub_col, spark_vals, spark_col in kpis:
-        with col:
-            st.markdown(
-                f"""
-                <div class="kpi-card">
-                    <div class="kpi-label">{title}</div>
-                    <div class="kpi-val">{val}</div>
-                    <div class="kpi-sub" style="color:{sub_col};">{sub}</div>
-                    {build_sparkline_svg(spark_vals, spark_col)}
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-    st.write("")
-
-    # Navigation Tabs (Clean, Spacious, Non-Cramped)
-    tab_overview, tab_procs, tab_mem, tab_incidents = st.tabs([
-        ":material/monitoring: Overview",
-        ":material/account_tree: Processes",
-        ":material/memory: Memory",
-        ":material/history: Incidents",
-    ])
-
-    with tab_overview:
-        st.markdown("#### :material/show_chart: Live Kernel Resource Timeline (Sliding Window)")
-        hist_df = pd.DataFrame(hist_list)
-        if not hist_df.empty:
-            fig = go.Figure()
-            fig.add_trace(go.Scatter(
-                x=hist_df["time"], y=hist_df["cpu"], mode="lines", name="CPU %",
-                line=dict(color="#22D3EE", width=2.2), fill="tozeroy", fillcolor="rgba(34, 211, 238, 0.12)"
-            ))
-            fig.add_trace(go.Scatter(
-                x=hist_df["time"], y=hist_df["ram"], mode="lines", name="RAM %",
-                line=dict(color="#818CF8", width=2.2), fill="tozeroy", fillcolor="rgba(129, 140, 248, 0.10)"
-            ))
-            fig.add_hline(y=80, line_dash="dash", line_color="rgba(239, 68, 68, 0.55)", annotation_text="80% Threshold")
-            fig.update_layout(
-                height=310,
-                uirevision="live",
-                paper_bgcolor="rgba(18,24,38,0.55)",
-                plot_bgcolor="rgba(11,15,23,0.45)",
-                font=dict(color="#CBD5E1"),
-                margin=dict(l=16, r=16, t=32, b=16),
-                hovermode="x unified",
-                yaxis=dict(range=[0, 100], gridcolor="rgba(255,255,255,0.06)", title="Utilization (%)"),
-                xaxis=dict(gridcolor="rgba(255,255,255,0.04)", title="Collector Timestamp"),
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-            )
-            st.plotly_chart(fig, use_container_width=True)
-
-        if snapshot["zombies"]:
-            st.markdown("#### :material/warning: Zombie Process Remediation")
-            for z in snapshot["zombies"]:
-                zc1, zc2, zc3 = st.columns([2.4, 1.1, 1.1])
-                with zc1:
-                    st.warning(f"Zombie **{z['name']}** (PID `{z['pid']}`) — Parent: **{z['parent_name']}** (PPID `{z['ppid']}`)")
-                with zc2:
-                    if st.button(f"Send SIGCHLD ({z['ppid']})", key=f"sigchld_{z['pid']}", use_container_width=True):
-                        res = request_zombie_parent_action(z["pid"], action="sigchld", confirmed=False)
-                        if res["status"] == "blocked":
-                            st.error(res["message"])
-                        else:
-                            st.session_state.pending_zombie_action = {
-                                "zombie_pid": z["pid"], "action": "sigchld",
-                                "start_time": res["start_time"], "token": res["token"], "message": res["message"],
-                            }
-                with zc3:
-                    if st.button(f"Terminate Parent ({z['ppid']})", key=f"termparent_{z['pid']}", use_container_width=True):
-                        res = request_zombie_parent_action(z["pid"], action="terminate", confirmed=False)
-                        if res["status"] == "blocked":
-                            st.error(res["message"])
-                        else:
-                            st.session_state.pending_zombie_action = {
-                                "zombie_pid": z["pid"], "action": "terminate",
-                                "start_time": res["start_time"], "token": res["token"], "message": res["message"],
-                            }
-
-    with tab_procs:
-        st.markdown("#### :material/list_alt: Process Explorer & Safe `pidfd` Control")
-        f1, f2 = st.columns([2, 1])
-        with f1:
-            search_term = st.text_input("Search by process name or PID", placeholder="e.g. firefox, python3, 4521...")
-        with f2:
-            state_filter = st.selectbox("Filter by State", ["All", "R (Running)", "S (Sleeping)", "Z (Zombie)", "I (Idle)"])
-
-        all_df = pd.DataFrame(snapshot["all_processes"])
-        if not all_df.empty:
-            all_df["rss_mb"] = (all_df["rss_kb"] / 1024.0).round(2)
-            total_mem_kb = max(1, snapshot["memory"]["total_mb"] * 1024.0)
-            all_df["ram_percent"] = ((all_df["rss_kb"] / total_mem_kb) * 100.0).round(2)
-
-            if search_term.strip():
-                q = search_term.strip().lower()
-                all_df = all_df[
-                    all_df["name"].str.lower().str.contains(q, na=False) | all_df["pid"].astype(str).str.contains(q)
-                ]
-            if state_filter != "All":
-                code = state_filter[0]
-                all_df = all_df[all_df["state"] == code]
-
-            view_df = all_df[["pid", "ppid", "name", "state", "cpu_percent", "ram_percent", "rss_mb", "threads", "nice"]].head(50)
-            st.dataframe(
-                view_df,
-                use_container_width=True,
-                hide_index=True,
-                column_config={
-                    "pid": st.column_config.NumberColumn("PID", format="%d"),
-                    "ppid": st.column_config.NumberColumn("PPID", format="%d"),
-                    "name": "Process",
-                    "state": "State",
-                    "cpu_percent": st.column_config.ProgressColumn("CPU %", min_value=0, max_value=100, format="%.1f%%"),
-                    "ram_percent": st.column_config.ProgressColumn("RAM %", min_value=0, max_value=100, format="%.1f%%"),
-                    "rss_mb": st.column_config.NumberColumn("RSS (MB)", format="%.1f"),
-                    "threads": "Threads",
-                    "nice": "Nice",
-                },
-            )
-
-        st.markdown("##### :material/shield: Safe Process Action")
-        p1, p2, p3 = st.columns([1.2, 1.5, 1.3])
-        default_pid = int(snapshot["top_memory_processes"][0]["pid"]) if snapshot["top_memory_processes"] else 1
-        with p1:
-            target_pid = st.number_input("Target PID", min_value=1, step=1, value=default_pid)
-        with p2:
-            sig_choice = st.selectbox("Signal", ["SIGTERM (15) - Graceful", "SIGKILL (9) - Force"])
-        with p3:
-            st.write("")
-            st.write("")
-            if st.button(":material/stop_circle: Request Stop", type="primary", use_container_width=True):
-                res = request_process_stop(int(target_pid), confirmed=False)
-                if res["status"] == "blocked":
-                    st.error(res["message"])
-                elif res["status"] == "confirmation_required":
-                    st.session_state.pending_stop = {
-                        "pid": int(target_pid),
-                        "force": "SIGKILL" in sig_choice,
-                        "start_time": res["start_time"],
-                        "token": res["token"],
-                        "message": res["message"],
-                    }
-
-    with tab_mem:
-        st.markdown("#### :material/memory: RAM & Swap Breakdown")
-        mc1, mc2, mc3 = st.columns(3)
-        mc1.metric("Physical RAM Used", f"{mem['used_mb']} MB", f"of {mem['total_mb']} MB ({mem['ram_percent']}%)")
-        mc2.metric("Available RAM", f"{mem['available_mb']} MB", "Reclaimable + Free")
-        mc3.metric("Swap Space Used", f"{mem['swap_used_mb']} MB", f"of {mem['swap_total_mb']} MB ({mem['swap_percent']}%)")
-
-        mem_df = pd.DataFrame(snapshot["top_memory_processes"][:10])
-        if not mem_df.empty:
-            fig_m = go.Figure(go.Bar(
-                x=mem_df["rss_mb"][::-1],
-                y=mem_df["name"][::-1] + " (" + mem_df["pid"][::-1].astype(str) + ")",
-                orientation="h",
-                marker_color="#818CF8",
-            ))
-            fig_m.update_layout(
-                height=320,
-                paper_bgcolor="rgba(18,24,38,0.55)",
-                plot_bgcolor="rgba(11,15,23,0.45)",
-                font=dict(color="#CBD5E1"),
-                margin=dict(l=16, r=16, t=24, b=16),
-                xaxis=dict(title="Resident Set Size (MB)", gridcolor="rgba(255,255,255,0.06)"),
-            )
-            st.plotly_chart(fig_m, use_container_width=True)
-
-    with tab_incidents:
-        st.markdown("#### :material/history: Severity-Coded Incident Feed")
-        inc_list = list(st.session_state.incidents)
-        if not inc_list:
-            st.success(":material/check_circle: No anomalies or threshold breaches recorded in this session.")
-        else:
-            st.dataframe(pd.DataFrame(inc_list), use_container_width=True, hide_index=True)
-
-
-# Render Live Fragment at Top
-render_live_observatory()
-
-st.divider()
-
-# Dedicated Full-Width AI Doctor Section (Outside run_every fragment so chat is never interrupted!)
-snap_now = st.session_state.get("latest_snapshot")
-snap_badge_time = datetime.fromtimestamp(snap_now["timestamp_ms"] / 1000.0).strftime("%H:%M:%S") if snap_now else "--:--:--"
-
-ai_head_l, ai_head_r = st.columns([2.5, 1])
-with ai_head_l:
-    st.markdown("### :material/smart_toy: AI Doctor — Kernel Diagnostic Copilot")
-with ai_head_r:
+def render_header(n, score, status):
+    cls = {"Healthy": "ok", "Warning": "warn", "Critical": "crit"}[status]
     st.markdown(
-        f'<div style="text-align:right;margin-top:8px;"><span style="font-size:0.78rem;padding:4px 12px;border-radius:999px;background:rgba(34,211,238,0.12);color:#22D3EE;border:1px solid rgba(34,211,238,0.3);">Based on live snapshot • {snap_badge_time}</span></div>',
+        '<div class="sod-header"><div><div class="sod-title">Smart OS Doctor</div>'
+        '<div class="sod-sub">Live Linux process, memory and scheduler observability</div></div>'
+        '<div class="sod-meta">'
+        f'<div class="sod-meta-item"><div class="k">System uptime</div><div class="v">{fmt_uptime(n["uptime"])}</div></div>'
+        f'<div class="sod-meta-item"><div class="k">Last sample</div><div class="v">{fmt_time(n["ts"])}</div></div>'
+        f'<div class="sod-health {cls}"><span class="sod-dot"></span><span>{score}<small>/100</small></span><span>{status}</span></div>'
+        "</div></div>",
         unsafe_allow_html=True,
     )
 
-qa1, qa2, qa3, qa4 = st.columns(4)
-quick_prompt = st.session_state.pop("queued_ai_prompt", None)
-with qa1:
-    if st.button(":material/speed: Why is CPU high?", use_container_width=True):
-        quick_prompt = "Why is my CPU usage at its current level right now?"
-with qa2:
-    if st.button(":material/memory: Analyze RAM & Swap", use_container_width=True):
-        quick_prompt = "Analyze my current RAM and Swap utilization."
-with qa3:
-    if st.button(":material/bug_report: Check Zombies", use_container_width=True):
-        quick_prompt = "Are there any zombie processes and what should I do?"
-with qa4:
-    if st.button(":material/swap_horiz: Context Switches", use_container_width=True):
-        quick_prompt = "Explain the current context switches per second and scheduler activity."
+def render_alert(alert, t):
+    color = t["crit"] if alert["sev"] == "Critical" else t["warn"]
+    pill = "crit" if alert["sev"] == "Critical" else "warn"
+    cause = f'{html.escape(alert["pname"])} (PID {alert["pid"]})' if alert["pid"] else "not identified"
+    with st.container(border=True, key="alert_card"):
+        c1, c2, c3 = st.columns([6, 1.3, 1.6], vertical_alignment="center")
+        c1.markdown(
+            f"<style>.st-key-alert_card{{border-left:3px solid {color}!important}}</style>"
+            f'<div class="sod-alert-title"><span class="sod-pill {pill}">{alert["sev"]}</span> '
+            f'{html.escape(alert["title"])}</div>'
+            f'<div class="sod-alert-detail">Root cause: {cause}</div>',
+            unsafe_allow_html=True,
+        )
+        if c2.button("Explain", key="alert_explain", use_container_width=True):
+            st.session_state.pending_prompt = (
+                f"Explain the active alert '{alert['title']}'. Likely root cause: "
+                f"{alert['pname']} (PID {alert['pid']}). What is happening and what should I do?"
+            )
+            st.rerun()
+        c3.button(
+            "Stop Safely", key="alert_stop", use_container_width=True,
+            disabled=alert["pid"] in PROTECTED_PIDS or alert["pid"] is None,
+            on_click=begin, args=("stop", alert["pid"], "SIGTERM", alert["pname"], "alert"),
+        )
+        render_pending("alert")
 
-chat_box = st.container(height=360)
-with chat_box:
-    for msg in st.session_state.chat_messages:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
+def render_kpis(n):
+    spec = [
+        ("CPU usage", "cpu", "%", 1, True),
+        ("RAM usage", "ram", "%", 1, True),
+        ("Swap usage", "swap", "%", 1, True),
+        ("Context switches/s", "ctx", "", 0, True),
+        ("Active processes", "procs", "", 0, False),
+        ("Zombie processes (Z)", "zombies", "", 0, True),
+    ]
+    cards = []
+    for label, key, unit, dec, colored in spec:
+        v = n[key]
+        d = delta60(key, v, n["ts"])
+        if d is None:
+            sub, cls = "Collecting 60 s baseline", ""
+        elif abs(d) < 0.5 * 10 ** -dec:
+            sub, cls = "No change vs 60 s ago", ""
+        else:
+            arrow = "▲" if d > 0 else "▼"
+            sub = f"{arrow} {abs(d):,.{dec}f} vs 60 s ago"
+            cls = ("up" if d > 0 else "down") if colored else ""
+        cards.append(card(label, f"{v:,.{dec}f}", unit, sub, cls))
+    st.markdown(f'<div class="sod-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
 
-user_input = st.chat_input("Ask Smart OS Doctor about CPU, RAM, zombies, or type 'stop PID <number>'...")
-active_query = quick_prompt or user_input
+def build_chart(t) -> go.Figure:
+    hist = list(st.session_state.history)
+    x = [datetime.fromtimestamp(h["ts"] / 1000) for h in hist]
+    fig = go.Figure()
+    for key, name, color in (("cpu", "CPU %", t["cpu"]), ("ram", "RAM %", t["ram"])):
+        fig.add_trace(go.Scatter(
+            x=x, y=[h[key] for h in hist], name=name, mode="lines",
+            line=dict(color=color, width=2, shape="spline", smoothing=0.5),
+            fill="tozeroy", fillcolor=hex_rgba(color, 0.12),
+            hovertemplate="%{y:.1f}%",
+        ))
+    fig.add_hline(y=80, line_dash="dash", line_color=t["warn"], line_width=1,
+                  annotation_text="80% threshold", annotation_position="top right",
+                  annotation_font_color=t["muted"])
+    fig.update_layout(
+        height=340, margin=dict(l=48, r=16, t=36, b=36),
+        paper_bgcolor=t["surface"], plot_bgcolor=t["surface"],
+        font=dict(color=t["text"], size=12), hovermode="x unified",
+        legend=dict(orientation="h", y=1.14, x=0), uirevision="live",
+        xaxis=dict(showgrid=False, linecolor=t["border"], tickformat="%H:%M:%S"),
+        yaxis=dict(range=[0, 100], ticksuffix="%", gridcolor=t["border"], zeroline=False),
+    )
+    return fig
 
-if active_query:
-    st.session_state.chat_messages.append({"role": "user", "content": active_query})
-    current_snap = st.session_state.get("latest_snapshot") or get_system_snapshot()
-    with st.spinner("Gemini is analyzing live /proc telemetry..."):
-        ai_out = ask_os_assistant(active_query, current_snap)
-    reply_full = f"{ai_out['reply']}\n\n*— {ai_out['source']}*"
-    st.session_state.chat_messages.append({"role": "assistant", "content": reply_full})
+def zombie_panel(n):
+    zs = [p for p in n["plist"] if p["state"] == "Z"]
+    if not zs:
+        return
+    names = {p["pid"]: p["name"] for p in n["plist"]}
+    with st.container(border=True):
+        st.markdown(f"**Zombie parent remediation**: {len(zs)} zombie(s) detected")
+        c1, c2, c3 = st.columns([3, 3, 1.6], vertical_alignment="bottom")
+        z_selected = c1.selectbox(
+            "Zombie process", zs, key="zp_pid",
+            format_func=lambda z: f"Zombie {z['pid']} ({z['name']}) -> Parent {z['ppid']} ({names.get(z['ppid'], 'unknown')})",
+        )
+        action = c2.radio("Action", ["SIGCHLD", "SIGTERM"], horizontal=True, key="zp_act")
+        c3.button("Request action", key="zp_go", use_container_width=True,
+                  on_click=begin, args=("zombie", z_selected["pid"], action, names.get(z_selected["ppid"], "unknown"), "zombie"))
+        render_pending("zombie")
 
-    if ai_out.get("stop_target"):
-        target = ai_out["stop_target"]
-        check = request_process_stop(target["pid"], confirmed=False)
-        if check["status"] == "blocked":
-            st.session_state.chat_messages.append({"role": "assistant", "content": f"**Safety Block:** {check['message']}"})
-        elif check["status"] == "confirmation_required":
-            st.session_state.pending_stop = {
-                "pid": target["pid"],
-                "force": False,
-                "start_time": check["start_time"],
-                "token": check["token"],
-                "message": check["message"],
-            }
-    st.rerun()
+def tab_overview(n, t):
+    with st.container(border=True):
+        st.plotly_chart(build_chart(t), key="ts_chart", config={"displayModeBar": False}, use_container_width=True)
+    zombie_panel(n)
+
+def tab_processes(n):
+    plist = n["plist"]
+    c1, c2, c3 = st.columns([3, 3, 1.5])
+    q = c1.text_input("Search", placeholder="Search by name or PID", key="proc_q", label_visibility="collapsed").strip().lower()
+    states = c2.multiselect("State", list(STATE_LABELS), key="proc_states", placeholder="All states",
+                            format_func=lambda s: f"{s} {STATE_LABELS[s]}", label_visibility="collapsed")
+    sort = c3.selectbox("Sort", ["CPU %", "RAM %", "RSS MB", "PID"], key="proc_sort", label_visibility="collapsed")
+
+    rows = [p for p in plist if (not q or q in p["name"].lower() or q == str(p["pid"])) and (not states or p["state"] in states)]
+    sort_key = {"CPU %": "cpu", "RAM %": "ram", "RSS MB": "rss", "PID": "pid"}[sort]
+    rows.sort(key=lambda p: p[sort_key], reverse=sort != "PID")
+    shown = rows[:200]
+
+    if not shown:
+        st.info("No processes match the current filters.")
+    else:
+        body = [[p["pid"], p["ppid"], html.escape(p["name"]), state_pill(p["state"]),
+                 bar(p["cpu"]), bar(p["ram"], "ram"), f"{p['rss']:,.1f}", p["threads"], p["nice"]] for p in shown]
+        st.markdown(
+            table_html(["PID", "PPID", "Name", "State", "CPU %", "RAM %", "RSS MB", "Threads", "Nice"],
+                       body, num_cols={0, 1, 6, 7, 8}),
+            unsafe_allow_html=True,
+        )
+        st.caption(f"Showing {len(shown)} of {len(rows)} matching processes ({len(plist)} total).")
+
+    with st.container(border=True):
+        st.markdown("**Safe process control**")
+        names = {p["pid"]: p["name"] for p in plist}
+        pids = sorted(pid for pid in names if pid not in PROTECTED_PIDS)
+        c1, c2, c3 = st.columns([4, 3, 1.6], vertical_alignment="bottom")
+        pid = c1.selectbox("Process", pids, key="ctl_pid", format_func=lambda x: f"{x} - {names.get(x, '?')}")
+        sig = c2.radio("Signal", ["SIGTERM", "SIGKILL"], horizontal=True, key="ctl_sig")
+        c3.button("Request stop", key="ctl_go", use_container_width=True, disabled=pid is None,
+                  on_click=begin, args=("stop", pid, sig, names.get(pid, "?"), "panel"))
+        st.caption("Two-step: request a one-time token, then confirm. SIGTERM asks the process to exit; SIGKILL cannot be caught.")
+        render_pending("panel")
+
+def tab_memory(n, t):
+    cards = [
+        card("Physical RAM", fmt_gb(n["ram_total_mb"]), "", f"{fmt_gb(n['ram_used_mb'])} in use ({n['ram']:.1f}% used)"),
+        card("Available RAM", fmt_gb(n["ram_avail_mb"]), "", "Reclaimable without swapping"),
+        card("Swap", fmt_gb(n["swap_used_mb"]), "", f"of {fmt_gb(n['swap_total_mb'])} ({n['swap']:.1f}% used)"),
+    ]
+    st.markdown(f'<div class="sod-grid" style="grid-template-columns:repeat(3,minmax(0,1fr))">{"".join(cards)}</div>', unsafe_allow_html=True)
+
+    top = sorted(n["plist"], key=lambda p: p["rss"], reverse=True)[:10][::-1]
+    with st.container(border=True):
+        st.markdown("**Top 10 processes by resident memory**")
+        if not top:
+            st.info("No process data in this snapshot.")
+            return
+        fig = go.Figure(go.Bar(
+            x=[p["rss"] for p in top], y=[f"{p['name']} ({p['pid']})" for p in top],
+            orientation="h", marker_color=t["ram"],
+            text=[f"{p['rss']:,.0f} MB" for p in top], textposition="outside", cliponaxis=False,
+            hovertemplate="%{y}: %{x:,.1f} MB<extra></extra>",
+        ))
+        fig.update_layout(
+            height=380, margin=dict(l=8, r=64, t=8, b=32),
+            paper_bgcolor=t["surface"], plot_bgcolor=t["surface"], font=dict(color=t["text"], size=12),
+            xaxis=dict(title="RSS (MB)", gridcolor=t["border"], zeroline=False),
+            yaxis=dict(showgrid=False), uirevision="live",
+        )
+        st.plotly_chart(fig, key="mem_chart", config={"displayModeBar": False}, use_container_width=True)
+
+def tab_incidents():
+    inc = st.session_state.incidents
+    if not inc:
+        st.info("No incidents in this session. Alerts are logged here when a threshold is crossed.")
+        return
+    pill = {"Critical": "crit", "Warning": "warn", "Info": "info"}
+    rows = [[i["time"], f'<span class="sod-pill {pill[i["sev"]]}">{i["sev"]}</span>',
+             html.escape(i["title"]), html.escape(i["cause"]), html.escape(i["detail"])] for i in inc]
+    st.markdown(table_html(["Time", "Severity", "Alert", "Root cause", "Detail"], rows), unsafe_allow_html=True)
+    st.caption(f"{len(inc)} event(s) this session.")
+
+def live_view(badge_slot):
+    n = sample()
+    if n is None:
+        st.warning("Waiting for the first snapshot from the collector.")
+        return
+    t = THEMES[st.session_state.theme]
+    badge_slot.markdown(f'<div style="text-align:right"><span class="sod-pill info">Snapshot: {fmt_time(n["ts"])}</span></div>', unsafe_allow_html=True)
+
+    alerts = compute_alerts(n)
+    log_incidents(alerts, n["ts"])
+    score, status = health_score(n, alerts)
+
+    render_header(n, score, status)
+    msg = st.session_state.pop("flash", None)
+    if msg:
+        getattr(st, msg[0])(msg[1])
+    if alerts and status != "Healthy":
+        render_alert(alerts[0], t)
+    render_kpis(n)
+
+    tabs = st.tabs(["Overview", "Processes", "Memory", "Incidents"])
+    with tabs[0]:
+        tab_overview(n, t)
+    with tabs[1]:
+        tab_processes(n)
+    with tabs[2]:
+        tab_memory(n, t)
+    with tabs[3]:
+        tab_incidents()
+
+init_state()
+
+st.sidebar.subheader("Controls")
+st.sidebar.radio("Theme", ["Dark", "Light"], horizontal=True, key="theme")
+st.sidebar.divider()
+auto = st.sidebar.toggle("Auto-refresh live stream", value=True, key="auto")
+st.sidebar.slider("Sampling interval (s)", 1, 10, 2, key="interval", disabled=not auto)
+st.sidebar.button("Refresh now", use_container_width=True)
+
+st.markdown(theme_css(THEMES[st.session_state.theme]), unsafe_allow_html=True)
+
+live_area = st.container()
+ai_area = st.container()
+
+with ai_area:
+    st.markdown("### AI OS Doctor")
+    h1, h2 = st.columns([3, 2], vertical_alignment="center")
+    h1.caption("Ask about the current system snapshot. Answers are plain text only.")
+    badge_slot = h2.empty()
+    quick = None
+    for col, (label, text) in zip(st.columns(4), QUICK_PROMPTS):
+        if col.button(label, key=f"quick_{label}", use_container_width=True):
+            quick = text
+    history_box = st.container(height=360, border=True)
+
+with live_area:
+    run_every = st.session_state.interval if auto else None
+    st.fragment(run_every=run_every)(live_view)(badge_slot)
+
+typed = st.chat_input("Ask AI OS Doctor about the live snapshot...")
+prompt = typed or quick or st.session_state.pop("pending_prompt", None)
+
+chat = st.session_state.chat
+with history_box:
+    if not chat and not prompt:
+        st.caption("No messages yet. Pick a diagnostic above or type a question below.")
+    for m in chat:
+        with st.chat_message(m["role"]):
+            st.markdown(m["content"])
+    if prompt:
+        chat.append({"role": "user", "content": prompt})
+        with st.chat_message("user"):
+            st.markdown(prompt)
+        with st.chat_message("assistant"):
+            with st.spinner("Analyzing the latest snapshot..."):
+                try:
+                    res = ask_os_assistant(prompt, st.session_state.snapshot or get_system_snapshot())
+                    answer = f"{res['reply']}\n\n*— {res['source']}*" if isinstance(res, dict) else str(res)
+                except Exception as exc:
+                    answer = f"The assistant could not answer: {exc}"
+            st.markdown(answer)
+        chat.append({"role": "assistant", "content": answer})
+        del chat[:-60]
