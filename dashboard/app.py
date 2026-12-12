@@ -304,6 +304,7 @@ def init_state():
     ss.setdefault("history", deque(maxlen=150))
     ss.setdefault("incidents", [])
     ss.setdefault("active_alerts", {})
+    ss.setdefault("alert_streaks", {})
     ss.setdefault("chat", [])
     ss.setdefault("pending", None)
     ss.setdefault("snapshot", None)
@@ -342,30 +343,38 @@ def compute_alerts(n: dict) -> list:
     by_pid = {p["pid"]: p for p in plist}
     top_cpu = max(plist, key=lambda p: p["cpu"], default=None)
     top_mem = max(plist, key=lambda p: p["rss"], default=None)
+    streaks = st.session_state.setdefault("alert_streaks", {})
+    active = st.session_state.get("active_alerts", {})
     out = []
 
-    def add(kind, sev, title, detail, proc):
-        out.append(dict(
-            kind=kind, sev=sev, title=title, detail=detail,
-            pid=proc["pid"] if proc else None,
-            pname=proc["name"] if proc else "-",
-        ))
+    def check(kind, val, warn, crit, hyst, title, detail, proc, min_streak=3):
+        sev = level(val, warn, crit)
+        if sev:
+            streaks[kind] = streaks.get(kind, 0) + 1
+        elif kind in active and val >= (warn - hyst):
+            sev = active[kind][0]
+        else:
+            streaks[kind] = 0
+            return
+        if streaks.get(kind, 0) >= min_streak or kind in active:
+            out.append(dict(
+                kind=kind, sev=sev, title=title, detail=detail,
+                pid=proc["pid"] if proc else None,
+                pname=proc["name"] if proc else "-",
+            ))
 
-    sev = level(n["cpu"], *THRESH["cpu"])
-    if sev:
-        add("cpu", sev, f"High CPU usage ({n['cpu']:.0f}%)", "Top CPU consumer in this sample.", top_cpu)
-    sev = level(n["ram"], *THRESH["ram"])
-    if sev:
-        add("ram", sev, f"High memory usage ({n['ram']:.0f}%)", "Largest resident set in this sample.", top_mem)
-    sev = level(n["swap"], *THRESH["swap"])
-    if sev:
-        add("swap", sev, f"Swap in use ({n['swap']:.0f}%)", "Largest resident set in this sample.", top_mem)
-    sev = level(n["zombies"], *THRESH["zombies"])
-    if sev:
-        counts = Counter(p["ppid"] for p in plist if p["state"] == "Z")
-        ppid = counts.most_common(1)[0][0] if counts else None
-        parent = by_pid.get(ppid) or ({"pid": ppid, "name": "unknown"} if ppid else None)
-        add("zombies", sev, f"{n['zombies']} zombie processes", "Parent is not reaping its children.", parent)
+    check("cpu", n["cpu"], *THRESH["cpu"], 5.0,
+          f"High CPU usage ({n['cpu']:.0f}%)", "Sustained high CPU across consecutive samples.", top_cpu)
+    check("ram", n["ram"], *THRESH["ram"], 3.0,
+          f"High memory usage ({n['ram']:.0f}%)", "Sustained high memory usage.", top_mem)
+    check("swap", n["swap"], *THRESH["swap"], 5.0,
+          f"Swap in use ({n['swap']:.0f}%)", "Sustained swap pressure.", top_mem)
+    counts = Counter(p["ppid"] for p in plist if p["state"] == "Z")
+    ppid = counts.most_common(1)[0][0] if counts else None
+    parent = by_pid.get(ppid) or ({"pid": ppid, "name": "unknown"} if ppid else None)
+    check("zombies", n["zombies"], *THRESH["zombies"], 1,
+          f"{n['zombies']} zombie processes", "Parent is not reaping its children.", parent, min_streak=2)
+
     out.sort(key=lambda a: a["sev"] != "Critical")
     return out
 
